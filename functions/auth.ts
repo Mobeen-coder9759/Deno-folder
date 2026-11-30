@@ -1,4 +1,5 @@
 import bcrypt from "npm:bcryptjs@2.4.3";
+import { createRemoteJWKSet, jwtVerify } from "npm:jose@5.2.4"; // same pinned version as _shared/auth.ts
 import { handler, json, readJson, subpath, clientIp, audit, HttpError } from "../_shared/http.ts";
 import { pool, query } from "../_shared/db.ts";
 import { signToken, authorize } from "../_shared/auth.ts";
@@ -14,6 +15,8 @@ const LOGIN_WINDOW = 15 * 60;
 const PUBLIC_USER = "id, clinic_id, role, username, name"; // constant: never select password_hash for responses
 const MANAGED_USER = `${PUBLIC_USER}, email, is_active, created_at`; // what the admin's user list shows
 const RESET_INVALID = "Reset link is invalid or has expired.";
+// Google's public signing keys; jose caches them and refreshes when Google rotates them
+const GOOGLE_JWKS = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 
 const norm = (s: string) => s.trim().toLowerCase();
 
@@ -178,6 +181,59 @@ export default handler(async (req) => {
     await clearRateLimit(userKey); // a successful sign-in must not count towards the lockout
     if (acctKey) await clearRateLimit(acctKey);
     const { password_hash: _h, is_active: _a, ...user } = u;
+    return json({ token: await signToken(user), user });
+  }
+
+  // POST /auth/google { credential }  <- the ID token from the "Sign in with Google" button.
+  // Signs in EXISTING users only: matched by Google's verified email, then pinned to Google's stable `sub`.
+  // It never creates accounts, because every user belongs to a clinic and clinics are made via /auth/register.
+  if (a === "google" && req.method === "POST") {
+    await rateLimit(`google:ip:${clientIp(req)}`, 20, LOGIN_WINDOW);
+    const clientId = Deno.env.get("GOOGLE_CLIENT_ID");
+    if (!clientId) throw new HttpError(503, "Google sign-in is not configured");
+
+    const { credential } = (await readJson(req)) as { credential?: unknown };
+    if (typeof credential !== "string" || credential.length < 20 || credential.length > 4096) {
+      throw new HttpError(400, "Invalid request");
+    }
+
+    let claims;
+    try {
+      ({ payload: claims } = await jwtVerify(credential, GOOGLE_JWKS, {
+        algorithms: ["RS256"],
+        issuer: ["https://accounts.google.com", "accounts.google.com"],
+        audience: clientId, // a token minted for some OTHER app's client id is rejected here
+      }));
+    } catch {
+      throw new HttpError(401, "Google sign-in failed");
+    }
+    const sub = claims.sub;
+    const email = claims.email;
+    if (claims.email_verified !== true || typeof sub !== "string" || typeof email !== "string") {
+      throw new HttpError(401, "Google sign-in failed");
+    }
+
+    const { rows } = await query(
+      `SELECT ${PUBLIC_USER}, is_active, google_sub FROM app_users
+        WHERE google_sub = $1 OR lower(email) = lower($2)
+        ORDER BY (google_sub = $1) DESC NULLS LAST  -- a row already linked to this Google account wins
+        LIMIT 1`,
+      [sub, email],
+    );
+    const u = rows[0];
+    if (!u || u.is_active !== true || u.clinic_id == null || (u.google_sub && u.google_sub !== sub)) {
+      throw new HttpError(401, "No account is linked to this Google account");
+    }
+    if (!u.google_sub) {
+      // First Google login: pin the account to this Google identity so a recycled email can't take it over later
+      try {
+        await query(`UPDATE app_users SET google_sub = $1 WHERE id = $2 AND google_sub IS NULL`, [sub, u.id]);
+      } catch (e) {
+        if (isUniqueViolation(e)) throw new HttpError(401, "No account is linked to this Google account");
+        throw e;
+      }
+    }
+    const { is_active: _ia, google_sub: _gs, ...user } = u;
     return json({ token: await signToken(user), user });
   }
 

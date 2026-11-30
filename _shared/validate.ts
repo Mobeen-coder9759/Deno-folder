@@ -80,9 +80,9 @@ export const patientUpdate = z.object({
 export const patientKeyQuery = z.object({ name: text(150), phone: phone.optional() }).strict();
 
 // ---------- Analytics ----------
-export const analyticsQuery = z.object({ 
+export const analyticsQuery = z.object({
   // Caps the lookback to 1 year max, defaults to 30 days
-  days: z.coerce.number().int().min(1).max(365).default(30) 
+  days: z.coerce.number().int().min(1).max(365).default(30)
 }).strict();
 
 // ---------- Auth ----------
@@ -104,9 +104,11 @@ export const loginBody = z.object({
 }).strict();
 export const createUserBody = z.object({
   username, password: newPassword, name: text(100), role: z.enum(["admin", "staff", "hr"]),
+  email: email.optional(), // Added so Zod strict() doesn't throw on new email field
 }).strict();
 export const updateUserBody = z.object({
   is_active: z.boolean(), role: z.enum(["admin", "staff", "hr"]), name: text(100),
+  email: email.optional(), // Added so Zod strict() doesn't throw on new email field
 }).partial().strict().refine((o) => Object.keys(o).length > 0, "Nothing to update");
 
 // ---------- Password reset ----------
